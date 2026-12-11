@@ -16,6 +16,11 @@ Behaviour:
   * DRY RUN by default. Pass --apply to actually move files.
   * After moving, empty source directories are pruned by default; pass
     --no-prune-empty to keep them.
+  * Pass --hardlink to hard-link files into the library instead of moving them.
+    Source files stay in place (active torrents keep seeding) and no data is
+    copied; source and destination must be on the same filesystem. In this mode
+    junk is not deleted, empty folders are not pruned, and duplicate losers are
+    left in the source (reported as notes).
   * Scans into scene-release folders (YTS, GalaxyRG, PSA, ...) to find the video.
   * Recognises dotted (Movie.2024.1080p...) and spaced (Show S02E05 Title 1080p...)
     names, season packs (Show.S02, "Season 1", "...S01.COMPLETE"), and simple
@@ -43,6 +48,7 @@ Python 3.8+, standard library only.
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
 import shutil
@@ -680,7 +686,8 @@ def unique_quarantine_path(dest_root: Path, video: Path,
 
 
 def make_plan(items: List[Item], dest_root: Path, movies_dir: str,
-              tv_dir: str, dup_policy: str) -> List[Action]:
+              tv_dir: str, dup_policy: str,
+              hardlink: bool = False) -> List[Action]:
     for it in items:
         it.dest = compute_dest(it, dest_root, movies_dir, tv_dir)  # type: ignore
 
@@ -703,25 +710,37 @@ def make_plan(items: List[Item], dest_root: Path, movies_dir: str,
         for i, it in enumerate(ordered):
             dest = getattr(it, "dest")
             if i > 0:
+                note = "duplicate of %s" % ordered[0].video.name
                 if dup_policy == "skip":
-                    actions.append(Action("SKIP", it, None,
-                                          "duplicate of %s" % ordered[0].video.name))
+                    actions.append(Action("SKIP", it, None, note))
+                elif hardlink:
+                    actions.append(Action(
+                        "SKIP", it, None,
+                        note + " (left in source; hardlink mode)"))
                 else:
                     qpath = unique_quarantine_path(dest_root, it.video, used_dup)
-                    actions.append(Action("QUARANTINE", it, qpath,
-                                          "duplicate of %s" % ordered[0].video.name))
+                    actions.append(Action("QUARANTINE", it, qpath, note))
                 continue
 
             if dest in used_dest:
-                qpath = unique_quarantine_path(dest_root, it.video, used_dup)
-                actions.append(Action("QUARANTINE", it, qpath,
-                                      "destination collision"))
+                if hardlink:
+                    actions.append(Action(
+                        "SKIP", it, None,
+                        "destination collision (left in source; hardlink mode)"))
+                else:
+                    qpath = unique_quarantine_path(dest_root, it.video, used_dup)
+                    actions.append(Action("QUARANTINE", it, qpath,
+                                          "destination collision"))
                 continue
 
             if dest.exists():
                 if dest.is_file() and file_size(dest) == it.size:
                     actions.append(Action("SKIP", it, dest,
                                           "identical file already exists"))
+                elif hardlink:
+                    actions.append(Action(
+                        "SKIP", it, None,
+                        "destination already exists (left in source; hardlink mode)"))
                 else:
                     qpath = unique_quarantine_path(dest_root, it.video, used_dup)
                     actions.append(Action("QUARANTINE", it, qpath,
@@ -828,8 +847,24 @@ def prune_empty(root: Path, keep: set) -> int:
     return removed
 
 
-def execute(actions: List[Action], apply: bool, review: List[str]) -> None:
+def place(src: Path, dest: Path, hardlink: bool) -> None:
+    if hardlink:
+        os.link(str(src), str(dest))
+    else:
+        shutil.move(str(src), str(dest))
+
+
+def _place_error(exc: OSError, hardlink: bool) -> str:
+    if hardlink and getattr(exc, "errno", None) == errno.EXDEV:
+        return ("hard link requires source and destination on the same "
+                "filesystem (no copy fallback)")
+    return str(exc)
+
+
+def execute(actions: List[Action], apply: bool, review: List[str],
+            hardlink: bool = False) -> None:
     used_subs: set = set()
+    verb = "link" if hardlink else "move"
     for a in actions:
         src = a.item.video
         if a.kind == "SKIP":
@@ -842,12 +877,14 @@ def execute(actions: List[Action], apply: bool, review: List[str]) -> None:
         if apply:
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)  # type: ignore
-                print("[%s] %s -> %s" % (a.kind, src, dest), flush=True)
-                shutil.move(str(src), str(dest))
+                label = "LINK" if hardlink and a.kind == "MOVE" else a.kind
+                print("[%s] %s -> %s" % (label, src, dest), flush=True)
+                place(src, dest, hardlink)
                 moved = True
             except OSError as exc:
-                print("[FAILED] %s: %s" % (src, exc), flush=True)
-                review.append("FAILED to move %s: %s" % (src, exc))
+                msg = _place_error(exc, hardlink)
+                print("[FAILED] %s: %s" % (src, msg), flush=True)
+                review.append("FAILED to %s %s: %s" % (verb, src, msg))
                 continue
         else:
             moved = True  # simulated
@@ -862,10 +899,12 @@ def execute(actions: List[Action], apply: bool, review: List[str]) -> None:
                     try:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         print("[SUBTITLE] %s -> %s" % (sub, target), flush=True)
-                        shutil.move(str(sub), str(target))
+                        place(sub, target, hardlink)
                     except OSError as exc:
-                        print("[FAILED] subtitle %s: %s" % (sub, exc), flush=True)
-                        review.append("Could not move subtitle %s: %s" % (sub, exc))
+                        msg = _place_error(exc, hardlink)
+                        print("[FAILED] subtitle %s: %s" % (sub, msg), flush=True)
+                        review.append("Could not %s subtitle %s: %s"
+                                      % (verb, sub, msg))
 
         if moved and apply and a.item.nfo and a.item.nfo.exists():
             nfo_dest = dest.with_suffix(".nfo")  # type: ignore
@@ -873,10 +912,12 @@ def execute(actions: List[Action], apply: bool, review: List[str]) -> None:
                 if not nfo_dest.exists():
                     nfo_dest.parent.mkdir(parents=True, exist_ok=True)
                     print("[NFO] %s -> %s" % (a.item.nfo, nfo_dest), flush=True)
-                    shutil.move(str(a.item.nfo), str(nfo_dest))
+                    place(a.item.nfo, nfo_dest, hardlink)
             except OSError as exc:
-                print("[FAILED] nfo %s: %s" % (a.item.nfo, exc), flush=True)
-                review.append("Could not move NFO %s: %s" % (a.item.nfo, exc))
+                msg = _place_error(exc, hardlink)
+                print("[FAILED] nfo %s: %s" % (a.item.nfo, msg), flush=True)
+                review.append("Could not %s NFO %s: %s"
+                              % (verb, a.item.nfo, msg))
 
 
 # --------------------------------------------------------------------------- #
@@ -898,6 +939,10 @@ def main(argv=None) -> int:
                     help="how to resolve duplicates (default: keep-newest)")
     ap.add_argument("--apply", action="store_true",
                     help="actually move files (default is a dry run)")
+    ap.add_argument("--hardlink", action="store_true",
+                    help="hard-link files into the library instead of moving "
+                         "them; source files stay in place for active torrents "
+                         "(same filesystem only, no copy fallback)")
     ap.add_argument("--no-prune-empty", dest="prune_empty", action="store_false",
                     default=True,
                     help="keep directories even if they become empty "
@@ -919,7 +964,7 @@ def main(argv=None) -> int:
                         skip_names=skip_names)
     canonicalize(items)
     actions = make_plan(items, dest_root, args.movies_dir, args.tv_dir,
-                        args.duplicates)
+                        args.duplicates, hardlink=args.hardlink)
 
     moved_paths = set()
     for a in actions:
@@ -928,10 +973,16 @@ def main(argv=None) -> int:
             moved_paths.update(a.item.subtitles)
     entries = processed_entries(actions)
     # Preview what will be cleaned (used for display in both modes; the actual
-    # deletion set is recomputed after the moves when applying).
-    junk_del, orphans = junk_plan(source, entries, moved_paths, apply=False)
+    # deletion set is recomputed after the moves when applying).  In hardlink
+    # mode the source (and its download markers) must stay intact.
+    if args.hardlink:
+        junk_del, orphans = [], []
+    else:
+        junk_del, orphans = junk_plan(source, entries, moved_paths, apply=False)
 
     mode = "APPLY" if args.apply else "DRY RUN"
+    if args.hardlink:
+        mode += " (hardlink)"
     print("Mode: %s   |   duplicates: %s   |   %d item(s) planned"
           % (mode, args.duplicates, len(items)))
     if not args.apply:
@@ -941,7 +992,9 @@ def main(argv=None) -> int:
             if a.kind == "SKIP":
                 print("[SKIP]       %s  (%s)" % (a.item.video, a.note))
                 continue
-            print("[%-10s] %s" % (a.kind, a.item.video))
+            print("[%-10s] %s"
+                  % ("LINK" if args.hardlink and a.kind == "MOVE" else a.kind,
+                     a.item.video))
             print("             -> %s%s" % (a.dest, "  (%s)" % a.note if a.note else ""))
             if a.dest is not None and a.item.subtitles:
                 for sub in a.item.subtitles:
@@ -954,9 +1007,11 @@ def main(argv=None) -> int:
         for j in junk_del:
             print("[DELETE JUNK] %s" % j)
 
-    execute(actions, apply=args.apply, review=review)
+    execute(actions, apply=args.apply, review=review, hardlink=args.hardlink)
+    if args.hardlink:
+        print("Hard-link mode: source folders left intact.")
 
-    if args.apply:
+    if args.apply and not args.hardlink:
         # Moves are done now; plan junk against the real filesystem so a failed
         # move never causes its download marker to be deleted.
         junk_del, _ = junk_plan(source, entries, moved_paths, apply=True)
@@ -977,7 +1032,8 @@ def main(argv=None) -> int:
     for o in orphans:
         review.append("Orphan download file left untouched: %s" % o)
 
-    for note in leftover_notes(entries, moved_paths, simulate=not args.apply):
+    for note in leftover_notes(entries, moved_paths,
+                               simulate=not args.apply or args.hardlink):
         review.append(note)
 
     counts = defaultdict(int)
@@ -985,9 +1041,14 @@ def main(argv=None) -> int:
         counts[a.kind] += 1
 
     print("-" * 78)
-    print("MOVE: %d  QUARANTINE: %d  SKIP: %d  JUNK: %d  NOTES: %d"
-          % (counts["MOVE"], counts["QUARANTINE"], counts["SKIP"],
-             len(junk_del), len(review)))
+    if args.hardlink:
+        print("LINK: %d  SKIP: %d  JUNK: %d  NOTES: %d"
+              % (counts["MOVE"], counts["SKIP"],
+                 len(junk_del), len(review)))
+    else:
+        print("MOVE: %d  QUARANTINE: %d  SKIP: %d  JUNK: %d  NOTES: %d"
+              % (counts["MOVE"], counts["QUARANTINE"], counts["SKIP"],
+                 len(junk_del), len(review)))
     if review:
         print("Notes:")
         for note in review:
